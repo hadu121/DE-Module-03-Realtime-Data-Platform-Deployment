@@ -23,8 +23,18 @@ class OrderProducer:
 
     def _delivery_callback(self, err: Any, msg: Any) -> None:
         """Callback triggered by poll() or flush() once Kafka broker responds."""
-        # TODO: Học viên hoàn thiện callback: nếu err is not None thì tăng failed_count, ngược lại tăng delivered_count
-        raise NotImplementedError("Học viên cần triển khai hàm _delivery_callback")
+        if err is not None:
+            self.failed_count += 1
+            logger.error("Delivery failed: %s", err)
+            return
+
+        self.delivered_count += 1
+        logger.debug(
+            "Delivered to %s [partition=%s, offset=%s]",
+            msg.topic(),
+            msg.partition(),
+            msg.offset(),
+        )
 
     def produce(
         self,
@@ -34,8 +44,22 @@ class OrderProducer:
         callback: Optional[Callable[[Any, Any], None]] = None,
     ) -> None:
         """Publishes a single message to Kafka. Key is mandatory to ensure consistent partition hashing."""
-        # TODO: Học viên gọi self.producer.produce() và self.producer.poll(0)
-        raise NotImplementedError("Học viên cần triển khai hàm produce")
+        if not key:
+            raise ValueError("Partition key must be a non-empty string")
+
+        cb = callback if callback is not None else self._delivery_callback
+        try:
+            self.producer.produce(
+                topic=topic,
+                key=key.encode("utf-8"),
+                value=value,
+                callback=cb,
+            )
+            self.producer.poll(0)
+        except KafkaException as exc:
+            self.failed_count += 1
+            logger.error("Kafka produce error on topic '%s': %s", topic, exc)
+            raise
 
     def flush(self, timeout: float = 10.0) -> int:
         """Wait for all outstanding messages to be delivered."""

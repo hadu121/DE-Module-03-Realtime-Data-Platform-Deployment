@@ -1,4 +1,5 @@
-from datetime import datetime
+from datetime import datetime, timezone
+from decimal import Decimal, InvalidOperation
 import json
 from pathlib import Path
 from typing import Any, Dict
@@ -32,23 +33,93 @@ def load_schema(schema_name: str) -> Dict[str, Any]:
     return _SCHEMA_CACHE[schema_name]
 
 
-def validate_order_created(event: Dict[str, Any]) -> None:
-    """Validates an OrderCreated event against both JSON Schema and business invariants.
+def _validate_utc_timestamp(value: Any, field_name: str = "event_time") -> None:
+    if not isinstance(value, str) or not value:
+        raise ValidationError(f"Business invariant failed: {field_name} must be a UTC timestamp", "INVALID_TIMESTAMP")
 
-    Business Invariants:
-    1. Boolean values must not be accepted for integer fields.
-    2. total_amount must exactly equal sum(item['quantity'] * item['unit_price']).
-    3. event_time must be a valid ISO-8601 UTC timestamp.
-    """
-    # TODO: Học viên hoàn thiện 2 tầng validation:
-    # 1. Dùng jsonschema.validate() với schema 'order_created.schema.json'
-    # 2. Kiểm tra Business Invariant: total_amount == sum(quantity * unit_price)
-    # 3. Kiểm tra không chấp nhận kiểu boolean trong các trường số
-    # 4. Kiểm tra timestamp UTC
-    raise NotImplementedError("Học viên cần triển khai hàm validate_order_created")
+    normalized = value[:-1] + "+00:00" if value.endswith("Z") else value
+    try:
+        dt = datetime.fromisoformat(normalized)
+    except ValueError as exc:
+        raise ValidationError(f"Business invariant failed: invalid {field_name}: {value}", "INVALID_TIMESTAMP") from exc
+
+    if dt.tzinfo is None or dt.utcoffset() != timezone.utc.utcoffset(dt):
+        raise ValidationError(f"Business invariant failed: {field_name} must be UTC: {value}", "INVALID_TIMESTAMP")
+
+
+def _assert_not_bool(value: Any, field_name: str) -> None:
+    if isinstance(value, bool):
+        raise ValidationError(f"Business invariant failed: boolean not allowed in '{field_name}'", "INVALID_TYPE")
+
+
+def _to_decimal(value: Any, field_name: str) -> Decimal:
+    _assert_not_bool(value, field_name)
+    try:
+        return Decimal(str(value))
+    except (InvalidOperation, TypeError, ValueError) as exc:
+        raise ValidationError(f"Business invariant failed: invalid number in '{field_name}'", "INVALID_NUMBER") from exc
+
+
+def validate_order_created(event: Dict[str, Any]) -> None:
+    """Validates an OrderCreated event against both JSON Schema and business invariants."""
+    if not isinstance(event, dict):
+        raise ValidationError("Business invariant failed: event must be a dict", "INVALID_ENVELOPE")
+
+    def _scan_bools(obj: Any, path: str = "") -> None:
+        if isinstance(obj, bool):
+            raise ValidationError(f"Business invariant failed: boolean at '{path}'", "INVALID_TYPE")
+        if isinstance(obj, dict):
+            for k, v in obj.items():
+                _scan_bools(v, f"{path}.{k}" if path else k)
+        elif isinstance(obj, list):
+            for i, v in enumerate(obj):
+                _scan_bools(v, f"{path}[{i}]")
+
+    _scan_bools(event)
+
+    schema = load_schema("order_created.schema.json")
+    try:
+        jsonschema.validate(instance=event, schema=schema)
+    except jsonschema.ValidationError as exc:
+        raise ValidationError(f"Schema validation failed: {exc.message}", "SCHEMA_VALIDATION_ERROR") from exc
+
+    _validate_utc_timestamp(event.get("event_time"), "event_time")
+
+    container = event.get("payload") if isinstance(event.get("payload"), dict) else event
+    items = container.get("items")
+    if not isinstance(items, list) or len(items) == 0:
+        raise ValidationError("Business invariant failed: items must be a non-empty list", "INVALID_ITEMS")
+
+    computed_total = Decimal("0")
+    for idx, item in enumerate(items):
+        if not isinstance(item, dict):
+            raise ValidationError(f"Business invariant failed: items[{idx}] must be a dict", "INVALID_ITEM")
+
+        qty_raw = item.get("quantity")
+        _assert_not_bool(qty_raw, f"items[{idx}].quantity")
+        if not isinstance(qty_raw, int):
+            raise ValidationError(f"Business invariant failed: items[{idx}].quantity must be int", "INVALID_TYPE")
+
+        unit_price = _to_decimal(item.get("unit_price"), f"items[{idx}].unit_price")
+        computed_total += Decimal(qty_raw) * unit_price
+
+    total_amount = _to_decimal(container.get("total_amount"), "total_amount")
+    if total_amount != computed_total:
+        raise ValidationError(
+            f"Business invariant failed: total_amount ({total_amount}) != sum(quantity * unit_price) ({computed_total})",
+            "INVARIANT_VIOLATION",
+        )
 
 
 def validate_product_viewed(event: Dict[str, Any]) -> None:
     """Validates a ProductViewed event against JSON Schema and UTC timestamp rule."""
-    # TODO: Học viên hoàn thiện validation cho ProductViewed event
-    raise NotImplementedError("Học viên cần triển khai hàm validate_product_viewed")
+    if not isinstance(event, dict):
+        raise ValidationError("Business invariant failed: event must be a dict", "INVALID_ENVELOPE")
+
+    schema = load_schema("product_viewed.schema.json")
+    try:
+        jsonschema.validate(instance=event, schema=schema)
+    except jsonschema.ValidationError as exc:
+        raise ValidationError(f"Schema validation failed: {exc.message}", "SCHEMA_VALIDATION_ERROR") from exc
+
+    _validate_utc_timestamp(event.get("event_time"), "event_time")

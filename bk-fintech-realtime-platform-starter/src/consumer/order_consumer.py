@@ -56,24 +56,102 @@ class OrderConsumer:
             f.flush()
             os.fsync(f.fileno())
 
+    def _build_quarantine_envelope(self, msg: Any, error_type: str, reason: str) -> Dict[str, Any]:
+        raw_value = msg.value()
+        raw_bytes = raw_value if isinstance(raw_value, (bytes, bytearray)) else b""
+        key_bytes = msg.key()
+        key_str = key_bytes.decode("utf-8", errors="replace") if isinstance(key_bytes, (bytes, bytearray)) else None
+
+        return {
+            "quarantined_at": datetime.now(timezone.utc).isoformat(),
+            "topic": msg.topic(),
+            "partition": msg.partition(),
+            "offset": msg.offset(),
+            "key": key_str,
+            "error_type": error_type,
+            "reason": reason,
+            "payload_base64": base64.b64encode(bytes(raw_bytes)).decode("ascii"),
+        }
+
     def process_message(self, msg: Any) -> bool:
         """Processes a single Kafka message.
 
         Returns True if offset should be committed, False if infrastructure error.
         """
-        # TODO: Học viên hoàn thiện logic xử lý tin nhắn:
-        # 1. Giải mã payload và validate (validate_order_created)
-        # 2. Nếu hợp lệ: ghi vào processed.jsonl -> fsync
-        # 3. Nếu sai schema: ghi vào quarantine.jsonl (bọc base64) -> commit offset
-        # 4. Gọi commit offset đồng bộ: self.consumer.commit(message=msg, asynchronous=False)
-        raise NotImplementedError("Học viên cần triển khai hàm process_message")
+        raw_value = msg.value()
+
+        try:
+            event = deserialize_event(raw_value)
+            validate_order_created(event)
+        except (ValueError, TypeError) as exc:
+            envelope = self._build_quarantine_envelope(msg, "DESERIALIZATION_ERROR", str(exc))
+            self._append_to_file(self.quarantine_path, envelope)
+            logger.warning("[QUARANTINED] offset=%s reason=%s", msg.offset(), exc)
+            self.consumer.commit(message=msg, asynchronous=False)
+            logger.info("[OFFSET_COMMITTED] offset=%s (quarantine)", msg.offset())
+            return True
+        except ValidationError as exc:
+            envelope = self._build_quarantine_envelope(msg, exc.error_type, str(exc))
+            self._append_to_file(self.quarantine_path, envelope)
+            logger.warning("[QUARANTINED] offset=%s type=%s reason=%s", msg.offset(), exc.error_type, exc)
+            self.consumer.commit(message=msg, asynchronous=False)
+            logger.info("[OFFSET_COMMITTED] offset=%s (quarantine)", msg.offset())
+            return True
+
+        self._append_to_file(self.processed_path, event)
+        event_id = event.get("event_id") or event.get("payload", {}).get("order_id")
+        logger.info("[PERSISTED] event_id=%s partition=%s offset=%s", event_id, msg.partition(), msg.offset())
+
+        if self.crash_after_write_event_id and event_id == self.crash_after_write_event_id:
+            logger.critical("[CRASH_SIMULATED] Exiting with code 42 before commit for event_id=%s", event_id)
+            sys.exit(42)
+
+        try:
+            self.consumer.commit(message=msg, asynchronous=False)
+        except KafkaException as exc:
+            logger.error("[COMMIT_FAILED] offset=%s error=%s", msg.offset(), exc)
+            return False
+
+        logger.info("[OFFSET_COMMITTED] event_id=%s partition=%s offset=%s", event_id, msg.partition(), msg.offset())
+        return True
 
     def start(self, max_records: Optional[int] = None, idle_timeout: float = 15.0) -> None:
         self.consumer.subscribe([self.topic])
         logger.info("Consumer group '%s' subscribed to topic '%s'. Listening...", self.group_id, self.topic)
-        # TODO: Học viên hoàn thiện vòng lặp poll() và gọi process_message().
-        # Nếu process_message() trả False, dừng consumer trước khi commit offset tiếp theo.
-        raise NotImplementedError("Học viên cần triển khai vòng lặp start()")
+
+        processed_count = 0
+        last_message_time = time.monotonic()
+
+        try:
+            while self.running:
+                if max_records is not None and processed_count >= max_records:
+                    logger.info("Reached max_records=%s. Stopping consumer.", max_records)
+                    break
+
+                msg = self.consumer.poll(timeout=1.0)
+                if msg is None:
+                    if idle_timeout is not None and (time.monotonic() - last_message_time) >= idle_timeout:
+                        logger.info("Idle timeout (%.1fs) reached. Stopping consumer.", idle_timeout)
+                        break
+                    continue
+
+                if msg.error():
+                    err = msg.error()
+                    if err.code() == KafkaError._PARTITION_EOF:
+                        continue
+                    logger.error("Consumer error: %s", err)
+                    break
+
+                last_message_time = time.monotonic()
+                ok = self.process_message(msg)
+                if not ok:
+                    logger.error("Infrastructure failure during message processing. Stopping before next commit.")
+                    break
+
+                processed_count += 1
+        finally:
+            self.consumer.close()
+            logger.info("Consumer closed.")
 
 
 def main():
